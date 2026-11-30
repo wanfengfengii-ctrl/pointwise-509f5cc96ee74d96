@@ -19,6 +19,9 @@ from app.intake.media import InvalidRecording
 from app.intake.originals import get_original, init_original_store
 from app.intake.receipts import get_receipt, init_receipt_store
 from app.intake.submissions import submit_recording
+from app.listen.journey import drop_offer, get_listen_view, open_listen, request_offer, take_offer, take_payload
+from app.listen.store import init_listen_store
+from app.listen.switching import switch_candidates
 from app.review.audition import init_audition_store
 from app.review.coverage import init_coverage_store
 from app.review.decisions import adopt_receipt, get_decision, init_decision_store, list_receipt_decisions
@@ -54,6 +57,7 @@ def initialize_workbench(db: sqlite3.Connection):
         init_decision_store(db)
         init_coverage_store(db)
         init_release_store(db)
+        init_listen_store(db)
 
 
 def _path_id(raw):
@@ -102,6 +106,8 @@ def _read_route(db, parts):
             return release_payload(get_release(db, _path_id(release_id)))
         case ['releases', release_id, 'audio', recording_id]:
             return _audio_payload(get_release_audio(db, _path_id(release_id), _path_id(recording_id)))
+        case ['listens', listen_id]:
+            return get_listen_view(db, _path_id(listen_id))
         case _:
             raise NotFound('Unknown route')
 
@@ -148,6 +154,25 @@ def _write_route(db, parts, body):
             chapters = [identifier(chapter, 'chapter') for chapter in array(body['chapters'], 'chapters')]
             adoptions = [number(item, 'adoption_id', 1) for item in array(body['adoption_ids'], 'adoption_ids')]
             return release_payload(release_guide(db, frozen, chapters, adoptions))
+        case ['listens']:
+            fields(body, 'release_id', 'chapter_id')
+            release = number(body['release_id'], 'release_id', 1)
+            chapter = identifier(body['chapter_id'], 'chapter_id')
+            return open_listen(db, release, chapter)
+        case ['listens', listen_id, 'offer']:
+            fields(body)
+            return request_offer(db, _path_id(listen_id))
+        case ['listens', listen_id, 'take']:
+            fields(body, 'offer_id')
+            take, audio = take_offer(db, _path_id(listen_id), number(body['offer_id'], 'offer_id', 1))
+            return take_payload(take) | {'audio_base64': base64.b64encode(audio).decode('ascii')}
+        case ['listens', listen_id, 'drop']:
+            fields(body, 'offer_id')
+            return drop_offer(db, _path_id(listen_id), number(body['offer_id'], 'offer_id', 1))
+        case ['listens', listen_id, 'switch']:
+            fields(body, 'adoption_ids')
+            adoptions = [number(item, 'adoption_id', 1) for item in array(body['adoption_ids'], 'adoption_ids')]
+            return switch_candidates(db, _path_id(listen_id), adoptions)
         case _:
             raise NotFound('Unknown route')
 

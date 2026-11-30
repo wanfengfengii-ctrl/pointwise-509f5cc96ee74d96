@@ -62,8 +62,18 @@ def verify_release(client, release, tracks, names):
     return [[clip["start"], clip["end"]] for clip in clips]
 
 
-def probe_v1(client):
-    frozen_id, release, tracks = prepare(client)
+def expect_error(client, status, method, path, payload=None):
+    try:
+        client.request(method, path, payload)
+    except HTTPError as error:
+        with error as response:
+            body = json.load(response)
+            assert response.code == status, (path, body)
+            return body
+    raise AssertionError(f"Expected HTTP {status} for {method} {path}")
+
+
+def probe_v1(client, frozen_id, release, tracks):
     denied = {}
     for case, names, message in (
         ("overlap", ["new-ab", "new-b"], "Overlapping narration"),
@@ -87,11 +97,151 @@ def probe_v1(client):
     }
 
 
+def open_listen(client, release):
+    listen = client.post("/listens", {"release_id": release["release_id"], "chapter_id": "C1"})
+    assert listen == {"listen_id": listen["listen_id"], "cursor": 0}, listen
+    return listen["listen_id"]
+
+
+def offer_span(client, listen_id, track):
+    offer = client.post(f"/listens/{listen_id}/offer", {})
+    assert (offer["decision_id"], offer["start"], offer["end"]) == (
+        track["decision_id"], track["start"], track["end"]), offer
+    return offer
+
+
+def take_offer(client, listen_id, offer, track):
+    taken = client.post(f"/listens/{listen_id}/take", {"offer_id": offer["offer_id"]})
+    assert taken == {
+        "offer_id": offer["offer_id"], "decision_id": track["decision_id"],
+        "recording_id": track["recording_id"], "start": track["start"], "end": track["end"],
+        "audio_base64": track["audio_base64"],
+    }, taken
+    return taken
+
+
+def probe_listen_switch(client, release, tracks):
+    listen_id = open_listen(client, release)
+    view = client.get(f"/listens/{listen_id}")
+    policy = view["policy"]
+    assert policy in ("replace_offer", "keep_offer"), view
+    assert (view["release_id"], view["chapter_id"], view["cursor"]) == (release["release_id"], "C1", 0)
+    assert (view["switch_id"], view["offer"], view["takes"]) == (None, None, []), view
+    pending = offer_span(client, listen_id, tracks["old-a"])
+    assert client.post(f"/listens/{listen_id}/offer", {}) == pending
+    switched = client.post(f"/listens/{listen_id}/switch", {
+        "adoption_ids": [tracks["new-ab"]["decision_id"], tracks["new-b"]["decision_id"]],
+    })
+    assert switched == {"switch_id": switched["switch_id"], "policy": policy, "cursor": 0}, switched
+    if policy == "replace_offer":
+        stopped = expect_error(client, 409, "POST", f"/listens/{listen_id}/take",
+                               {"offer_id": pending["offer_id"]})
+        assert stopped["error"] == "offer_inactive", stopped
+        fresh = offer_span(client, listen_id, tracks["new-ab"])
+        taken = take_offer(client, listen_id, fresh, tracks["new-ab"])
+        expected_takes = 1
+    else:
+        taken = take_offer(client, listen_id, pending, tracks["old-a"])
+        fresh = offer_span(client, listen_id, tracks["new-b"])
+        take_offer(client, listen_id, fresh, tracks["new-b"])
+        expected_takes = 2
+    replayed = client.post(f"/listens/{listen_id}/take", {"offer_id": taken["offer_id"]})
+    assert replayed == taken, replayed
+    assert client.post(f"/listens/{listen_id}/offer", {}) == {"status": "complete"}
+    view = client.get(f"/listens/{listen_id}")
+    assert view["cursor"] == 2 and view["switch_id"] == switched["switch_id"], view
+    assert len(view["takes"]) == expected_takes, view
+    return {"listen_id": listen_id, "policy": policy, "switch_id": switched["switch_id"],
+            "takes": view["takes"], "view": view}
+
+
+def probe_failed_switch(client, release, tracks):
+    listen_id = open_listen(client, release)
+    pending = offer_span(client, listen_id, tracks["old-a"])
+    take_offer(client, listen_id, pending, tracks["old-a"])
+    denied = expect_error(client, 409, "POST", f"/listens/{listen_id}/switch",
+                          {"adoption_ids": [tracks["new-ab"]["decision_id"]]})
+    assert denied["error"] == "no_feasible_tail", denied
+    view = client.get(f"/listens/{listen_id}")
+    assert view["switch_id"] is None and view["cursor"] == 1, view
+    continuation = offer_span(client, listen_id, tracks["old-b"])
+    dropped = client.post(f"/listens/{listen_id}/drop", {"offer_id": continuation["offer_id"]})
+    assert dropped == {"offer_id": continuation["offer_id"], "cursor": 1}, dropped
+    invalid = expect_error(client, 422, "POST", f"/listens/{listen_id}/switch", {"adoption_ids": [9999]})
+    assert invalid["error"] == "invalid_adoption", invalid
+    switched = client.post(f"/listens/{listen_id}/switch",
+                           {"adoption_ids": [tracks["new-b"]["decision_id"]]})
+    assert switched["cursor"] == 1, switched
+    fresh = offer_span(client, listen_id, tracks["new-b"])
+    take_offer(client, listen_id, fresh, tracks["new-b"])
+    assert client.post(f"/listens/{listen_id}/offer", {}) == {"status": "complete"}
+    repeated = expect_error(client, 409, "POST", f"/listens/{listen_id}/switch",
+                            {"adoption_ids": [tracks["new-ab"]["decision_id"]]})
+    assert repeated["error"] == "already_switched", repeated
+    return {"listen_id": listen_id, "switch_id": switched["switch_id"],
+            "failed_switch": denied["error"]}
+
+
+def probe_switch_before_offer(client, release, tracks):
+    listen_id = open_listen(client, release)
+    switched = client.post(f"/listens/{listen_id}/switch", {
+        "adoption_ids": [tracks["old-a"]["decision_id"], tracks["new-ab"]["decision_id"]],
+    })
+    assert switched["cursor"] == 0, switched
+    fresh = offer_span(client, listen_id, tracks["new-ab"])
+    take_offer(client, listen_id, fresh, tracks["new-ab"])
+    assert client.post(f"/listens/{listen_id}/offer", {}) == {"status": "complete"}
+    return {"listen_id": listen_id, "switch_id": switched["switch_id"]}
+
+
+def probe_reopen(client, listen_id, tracks, expect):
+    view = client.get(f"/listens/{listen_id}")
+    assert view == expect["view"], view
+    by_recording = {track["recording_id"]: track for track in tracks.values()}
+    first_take = expect["takes"][0]
+    replay = client.post(f"/listens/{listen_id}/take", {"offer_id": first_take["offer_id"]})
+    assert replay["recording_id"] == first_take["recording_id"], replay
+    assert replay["audio_base64"] == by_recording[first_take["recording_id"]]["audio_base64"], replay
+    return {"listen_id": listen_id, "cursor": view["cursor"], "replays": len(expect["takes"])}
+
+
+def probe_resume(client, release, tracks):
+    listen_id = open_listen(client, release)
+    pending = offer_span(client, listen_id, tracks["old-a"])
+    take_offer(client, listen_id, pending, tracks["old-a"])
+    return listen_id
+
+
+def probe_resumed(client, listen_id, tracks):
+    view = client.get(f"/listens/{listen_id}")
+    assert view["cursor"] == 1 and len(view["takes"]) == 1, view
+    continuation = offer_span(client, listen_id, tracks["old-b"])
+    take_offer(client, listen_id, continuation, tracks["old-b"])
+    assert client.post(f"/listens/{listen_id}/offer", {}) == {"status": "complete"}
+    return {"listen_id": listen_id, "cursor": client.get(f"/listens/{listen_id}")["cursor"]}
+
+
 def main():
     with TemporaryDirectory(prefix="guide-listen-example-") as directory:
-        with local_workbench(Path(directory) / "workbench.sqlite3") as client:
-            result = probe_v1(client)
-    print(json.dumps(result, ensure_ascii=False))
+        database = Path(directory) / "workbench.sqlite3"
+        with local_workbench(database) as client:
+            frozen_id, release, tracks = prepare(client)
+            ordinary = probe_v1(client, frozen_id, release, tracks)
+            switched = probe_listen_switch(client, release, tracks)
+            failed = probe_failed_switch(client, release, tracks)
+            early = probe_switch_before_offer(client, release, tracks)
+            resumed_id = probe_resume(client, release, tracks)
+        with local_workbench(database) as client:
+            replayed = probe_reopen(client, switched["listen_id"], tracks, switched)
+            resumed = probe_resumed(client, resumed_id, tracks)
+    print(json.dumps({
+        "ordinary": ordinary,
+        "listen_switch": {key: switched[key] for key in ("listen_id", "policy", "switch_id", "takes")},
+        "failed_switch": failed,
+        "switch_before_offer": early,
+        "reopened": replayed,
+        "resumed": resumed,
+    }, ensure_ascii=False))
 
 
 if __name__ == "__main__":

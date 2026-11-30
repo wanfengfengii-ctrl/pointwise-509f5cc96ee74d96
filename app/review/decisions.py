@@ -69,11 +69,16 @@ def _decision_from_row(row) -> AdoptionDecision:
     return AdoptionDecision(decision_id, audition_id, receipt_id, frozen_id, status, reason, coverage)
 
 
-def get_decision(db: sqlite3.Connection, decision_id: int) -> AdoptionDecision:
+def find_decision(db: sqlite3.Connection, decision_id: int) -> AdoptionDecision | None:
     row = db.execute(_DECISION_ROWS + ' WHERE d.decision_id = ?', (decision_id,)).fetchone()
-    if row is None:
+    return _decision_from_row(row) if row is not None else None
+
+
+def get_decision(db: sqlite3.Connection, decision_id: int) -> AdoptionDecision:
+    decision = find_decision(db, decision_id)
+    if decision is None:
         raise NotFound(f'Unknown decision {decision_id}')
-    return _decision_from_row(row)
+    return decision
 
 
 def list_receipt_decisions(db: sqlite3.Connection, receipt_id: str) -> tuple[AdoptionDecision, ...]:
