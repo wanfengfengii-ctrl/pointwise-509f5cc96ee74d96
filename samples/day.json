@@ -1,0 +1,14 @@
+{
+  "draft_id": "liuqiao",
+  "edits": [
+    {"op":"add_chapter","chapter":"C1","at":0,"title":"老渡口","texts":["前面是石阶。","请看旧渡牌。","河水退时能看见拴船石。","向前走到柳荫下。"],"segments":[4]},
+    {"op":"add_chapter","chapter":"C2","at":1,"title":"回望","texts":["回头能看见桥拱。","导览到此结束。"],"segments":[2]}
+  ],
+  "recut": [{"op":"resegment","chapter":"C1","segments":[1,1,2]}],
+  "rate": 8000,
+  "tracks": [
+    {"chapter":"C1","start":0,"end":2,"receipt_id":"ferry-a","frames":3200},
+    {"chapter":"C1","start":2,"end":4,"receipt_id":"ferry-b","frames":5200},
+    {"chapter":"C2","start":0,"end":2,"receipt_id":"bridge-a","frames":800}
+  ]
+}
